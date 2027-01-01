@@ -1,0 +1,536 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Borewell Echo Depth</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 12px; background: #f2f4f7; color: #111; }
+  h1 { font-size: 1.3em; margin: 4px 0 12px; }
+  h2 { font-size: 1.1em; margin: 0 0 8px; }
+  .card { background: #fff; border-radius: 10px; padding: 12px; margin-bottom: 12px; box-shadow: 0 1px 3px rgba(0,0,0,.12); }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 8px 0; }
+  label { display: block; font-size: .9em; }
+  input, select { width: 100%; box-sizing: border-box; font-size: 1.05em; padding: 6px; margin-top: 2px; }
+  button { font-size: 1.05em; padding: 10px 14px; border: 0; border-radius: 8px; background: #1f6feb; color: #fff; margin: 4px 4px 4px 0; }
+  button.secondary { background: #6e7781; }
+  button.cand { background: #e7ecf3; color: #111; }
+  button.cand.sel { background: #1f6feb; color: #fff; }
+  button:disabled { opacity: .5; }
+  #start { width: 100%; font-size: 1.3em; padding: 14px; }
+  #status { margin-top: 8px; font-weight: 600; min-height: 1.4em; }
+  #big { font-size: 2.4em; font-weight: 700; }
+  #quality { margin-bottom: 8px; }
+  canvas { width: 100%; height: 220px; display: block; border: 1px solid #ddd; border-radius: 6px; }
+  .row { display: flex; gap: 6px; align-items: center; }
+  .row input { flex: 1; }
+  table { width: 100%; border-collapse: collapse; font-size: .9em; }
+  td, th { border-bottom: 1px solid #eee; padding: 4px; text-align: left; }
+  .small { font-size: .85em; color: #555; }
+  .warn { color: #b35900; }
+  .good { color: #1a7f37; }
+  .bad { color: #cf222e; }
+</style>
+</head>
+<body>
+<h1>Borewell Echo Depth</h1>
+
+<div class="card">
+  <label>Mode
+    <select id="mode">
+      <option value="chirp">Phone beeps by itself (recommended)</option>
+      <option value="bang">I make a bang (balloon / clap)</option>
+    </select>
+  </label>
+  <div class="grid">
+    <label>Search from (ft)<input id="minFt" type="number" value="50"></label>
+    <label>Search to (ft)<input id="maxFt" type="number" value="1200"></label>
+    <label>Air temp in well (°C)<input id="temp" type="number" value="27"></label>
+    <label>Phone below top (ft)<input id="offset" type="number" value="0" step="0.1"></label>
+    <label>Repeats<input id="reps" type="number" value="10"></label>
+    <label>Start delay (s)<input id="delay" type="number" value="10"></label>
+  </div>
+  <div id="speedInfo" class="small"></div>
+  <button id="start">Start</button>
+  <div id="status"></div>
+</div>
+
+<div class="card" id="resultCard" hidden>
+  <div id="big"></div>
+  <div id="quality"></div>
+  <canvas id="plot"></canvas>
+  <div class="small">Graph: echo strength vs depth. Red lines = echoes found. Tap a candidate below to select it.</div>
+  <div id="cands"></div>
+  <button id="save">Save this reading</button>
+  <div class="row" style="margin-top:8px">
+    <input id="known" type="number" placeholder="Known depth (ft)">
+    <button id="calib" class="secondary">Calibrate</button>
+  </div>
+  <div class="small">Calibrate once with a depth you measured by rope. It corrects the sound speed for your well.</div>
+</div>
+
+<div class="card">
+  <h2>Saved readings</h2>
+  <table id="log"></table>
+  <button id="csv" class="secondary">Export CSV</button>
+  <button id="clearLog" class="secondary">Clear log</button>
+  <button id="resetCal" class="secondary">Reset calibration</button>
+</div>
+
+<details class="card">
+  <summary><b>How to use</b></summary>
+  <ol>
+    <li>Pump OFF. Open the borewell cap. Keep it quiet around.</li>
+    <li>Phone volume to MAX. Tap Start and allow the microphone.</li>
+    <li>During the start delay, hold or hang the phone at the opening, bottom edge (speaker + mic) pointing down into the pipe. Cover the opening and phone with a cloth to block outside noise.</li>
+    <li><b>Tie the phone securely if it goes inside the pipe. A dropped phone is lost and can damage the pump.</b></li>
+    <li>Chirp mode: the phone beeps by itself. Bang mode: make one sharp bang at the opening every 5 seconds.</li>
+    <li>Three short beeps = finished. Take the phone out and read the result.</li>
+    <li>Repeat 2–3 times. Same depth each time (within ~5 ft) = reliable.</li>
+  </ol>
+</details>
+
+<script>
+// BEGIN DSP
+const DSP = (() => {
+  const FT = 0.3048;
+
+  function nextPow2(n) { let p = 1; while (p < n) p <<= 1; return p; }
+
+  // In-place iterative radix-2 complex FFT.
+  function fft(re, im, inverse) {
+    const n = re.length;
+    for (let i = 1, j = 0; i < n; i++) {
+      let bit = n >> 1;
+      for (; j & bit; bit >>= 1) j ^= bit;
+      j ^= bit;
+      if (i < j) {
+        let t = re[i]; re[i] = re[j]; re[j] = t;
+        t = im[i]; im[i] = im[j]; im[j] = t;
+      }
+    }
+    for (let len = 2; len <= n; len <<= 1) {
+      const ang = 2 * Math.PI / len * (inverse ? 1 : -1);
+      const wr = Math.cos(ang), wi = Math.sin(ang), half = len >> 1;
+      for (let i = 0; i < n; i += len) {
+        let cr = 1, ci = 0;
+        for (let k = 0; k < half; k++) {
+          const a = i + k, b = a + half;
+          const xr = re[b] * cr - im[b] * ci, xi = re[b] * ci + im[b] * cr;
+          re[b] = re[a] - xr; im[b] = im[a] - xi;
+          re[a] += xr; im[a] += xi;
+          const ncr = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = ncr;
+        }
+      }
+    }
+    if (inverse) for (let i = 0; i < n; i++) { re[i] /= n; im[i] /= n; }
+  }
+
+  // Linear chirp f0 -> f1 with 10% cosine taper at both ends.
+  function makeChirp(fs, f0, f1, dur) {
+    const n = Math.round(fs * dur), out = new Float32Array(n), k = (f1 - f0) / dur, taper = 0.1;
+    for (let i = 0; i < n; i++) {
+      const t = i / fs, x = i / (n - 1);
+      let w = 1;
+      if (x < taper) w = 0.5 - 0.5 * Math.cos(Math.PI * x / taper);
+      else if (x > 1 - taper) w = 0.5 - 0.5 * Math.cos(Math.PI * (1 - x) / taper);
+      out[i] = w * Math.sin(2 * Math.PI * (f0 * t + 0.5 * k * t * t));
+    }
+    return out;
+  }
+
+  const tplCache = new Map();
+
+  // Envelope of band-limited signal. With a template it is the envelope of the
+  // matched-filter (cross-correlation) output; index i = template starting at sample i.
+  function envelope(seg, fs, template, fLo, fHi) {
+    const extra = template ? template.length : 0;
+    const n = nextPow2(seg.length + extra);
+    const re = new Float64Array(n), im = new Float64Array(n);
+    re.set(seg);
+    fft(re, im, false);
+    let T = null;
+    if (template) {
+      const key = n + ':' + template.length + ':' + fs;
+      T = tplCache.get(key);
+      if (!T) {
+        const tr = new Float64Array(n), ti = new Float64Array(n);
+        tr.set(template); fft(tr, ti, false);
+        T = { re: tr, im: ti }; tplCache.set(key, T);
+      }
+    }
+    const tw = 150; // Hz, smooth band edges to avoid ringing
+    const half = n / 2;
+    for (let k = 0; k < n; k++) {
+      const f = k * fs / n;
+      let w = 0;
+      if (k > 0 && k < half && f >= fLo - tw && f <= fHi + tw) {
+        if (f < fLo) w = 0.5 - 0.5 * Math.cos(Math.PI * (f - (fLo - tw)) / tw);
+        else if (f > fHi) w = 0.5 - 0.5 * Math.cos(Math.PI * ((fHi + tw) - f) / tw);
+        else w = 1;
+      }
+      if (w === 0) { re[k] = 0; im[k] = 0; continue; }
+      let xr = re[k], xi = im[k];
+      if (T) {
+        const ar = T.re[k], ai = -T.im[k];
+        const r = xr * ar - xi * ai; xi = xr * ai + xi * ar; xr = r;
+      }
+      re[k] = 2 * w * xr; im[k] = 2 * w * xi; // analytic signal: positive freqs only
+    }
+    fft(re, im, true);
+    const out = new Float32Array(seg.length);
+    for (let i = 0; i < seg.length; i++) out[i] = Math.hypot(re[i], im[i]);
+    return out;
+  }
+
+  // For each approximate event start, find the direct sound (strongest peak in the
+  // search window), align on it, normalize, and average the envelopes after it.
+  function alignAndAverage(rec, fs, starts, segLen, searchLen, template, fLo, fHi) {
+    const tl = template ? template.length : 0;
+    const acc = new Float64Array(segLen);
+    let count = 0;
+    for (const st of starts) {
+      const s = Math.max(0, Math.round(st));
+      const e = s + searchLen + segLen + tl;
+      if (e > rec.length) continue;
+      const env = envelope(rec.subarray(s, e), fs, template, fLo, fHi);
+      let pk = 0, pv = 0;
+      for (let i = 0; i < searchLen; i++) if (env[i] > pv) { pv = env[i]; pk = i; }
+      if (!(pv > 0)) continue;
+      for (let i = 0; i < segLen; i++) acc[i] += env[pk + i] / pv;
+      count++;
+    }
+    if (!count) return null;
+    for (let i = 0; i < segLen; i++) acc[i] /= count;
+    return { env: acc, count };
+  }
+
+  // Find sharp loud sounds (bangs) separated by at least minGap samples.
+  function detectBangs(rec, fs, minGap) {
+    const blk = Math.max(1, Math.round(fs * 0.001));
+    const nb = Math.floor(rec.length / blk);
+    if (nb < 10) return [];
+    const e = new Float32Array(nb);
+    let prev = rec[0];
+    for (let b = 0; b < nb; b++) {
+      let m = 0;
+      for (let i = b * blk; i < (b + 1) * blk; i++) {
+        const d = Math.abs(rec[i] - prev); prev = rec[i];
+        if (d > m) m = d;
+      }
+      e[b] = m;
+    }
+    let mx = 0; for (let b = 0; b < nb; b++) if (e[b] > mx) mx = e[b];
+    const sorted = Array.from(e).sort((a, b) => a - b);
+    const med = sorted[Math.floor(nb / 2)];
+    const thr = Math.max(0.25 * mx, 8 * med);
+    const gap = Math.ceil(minGap / blk);
+    const out = [];
+    for (let b = 0; b < nb; b++) {
+      if (e[b] >= thr) {
+        let pb = b;
+        for (let j = b; j < Math.min(nb, b + 20); j++) if (e[j] > e[pb]) pb = j;
+        out.push(pb * blk);
+        b = pb + gap;
+      }
+    }
+    return out;
+  }
+
+  // Strongest echoes between minFt and maxFt (measured from the borewell top).
+  function findEchoes(env, fs, c, minFt, maxFt, offsetFt) {
+    const ftPerSample = c / (2 * fs) / FT;
+    const i0 = Math.max(1, Math.floor((minFt - offsetFt) / ftPerSample));
+    const i1 = Math.min(env.length - 2, Math.floor((maxFt - offsetFt) / ftPerSample));
+    const base = { ftPerSample, i0, i1, offsetFt, cands: [], noise: 0 };
+    if (i1 <= i0 + 10) return base;
+    const vals = Array.from(env.subarray(i0, i1)).sort((a, b) => a - b);
+    const noise = vals[Math.floor(vals.length / 2)] || 1e-12;
+    const peaks = [];
+    for (let i = i0; i <= i1; i++) if (env[i] >= env[i - 1] && env[i] > env[i + 1]) peaks.push(i);
+    peaks.sort((a, b) => env[b] - env[a]);
+    const sep = Math.max(1, Math.round(15 / ftPerSample));
+    const chosen = [];
+    for (const p of peaks) {
+      if (chosen.every(q => Math.abs(q - p) >= sep)) chosen.push(p);
+      if (chosen.length >= 5) break;
+    }
+    base.noise = noise;
+    base.cands = chosen.map(i => ({ i, ft: i * ftPerSample + offsetFt, snr: env[i] / noise }));
+    return base;
+  }
+
+  function quality(snr, count) {
+    const clear = count >= 5 ? 4 : 6, weak = count >= 5 ? 2.5 : 4;
+    if (snr >= clear) return 'clear';
+    if (snr >= weak) return 'weak';
+    return 'none';
+  }
+
+  function soundSpeed(tempC) { return 331.3 + 0.606 * tempC; }
+
+  return { FT, nextPow2, fft, makeChirp, envelope, alignAndAverage, detectBangs, findEchoes, quality, soundSpeed };
+})();
+// END DSP
+
+// ---------------- App ----------------
+const $ = id => document.getElementById(id);
+const CHIRP = { f0: 500, f1: 4000, dur: 0.2 };
+const MIN_SPEED = 320; // m/s, conservative, so the recorded window always covers maxFt
+let last = null, selected = 0, busy = false;
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const setStatus = (t, cls) => { const s = $('status'); s.textContent = t; s.className = cls || ''; };
+
+function getSpeed() {
+  const cal = parseFloat(localStorage.getItem('bwSpeed'));
+  if (cal > 0) return { c: cal, cal: true };
+  const T = parseFloat($('temp').value);
+  return { c: DSP.soundSpeed(isFinite(T) ? T : 27), cal: false };
+}
+function showSpeed() {
+  const s = getSpeed();
+  $('speedInfo').textContent = `Sound speed used: ${s.c.toFixed(1)} m/s ` + (s.cal ? '(calibrated)' : '(from temperature)');
+}
+
+function num(id, lo, hi, name) {
+  const v = parseFloat($(id).value);
+  if (!isFinite(v) || v < lo || v > hi) throw new Error(`${name} must be between ${lo} and ${hi}`);
+  return v;
+}
+function readSettings() {
+  const s = {
+    mode: $('mode').value,
+    minFt: num('minFt', 5, 3000, 'Search from'),
+    maxFt: num('maxFt', 20, 3000, 'Search to'),
+    offset: num('offset', 0, 50, 'Phone below top'),
+    reps: Math.round(num('reps', 1, 30, 'Repeats')),
+    delay: Math.round(num('delay', 0, 120, 'Start delay')),
+  };
+  if (s.maxFt <= s.minFt + 10) throw new Error('"Search to" must be bigger than "Search from"');
+  s.c = getSpeed().c;
+  return s;
+}
+function softSettings() {
+  const f = (id, d) => { const v = parseFloat($(id).value); return isFinite(v) ? v : d; };
+  return { minFt: f('minFt', 50), maxFt: f('maxFt', 1200), offset: f('offset', 0), c: getSpeed().c };
+}
+
+function beeps(ctx, n, freq) {
+  const t0 = ctx.currentTime + 0.05;
+  for (let k = 0; k < n; k++) {
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.frequency.value = freq; g.gain.value = 0.8;
+    o.connect(g); g.connect(ctx.destination);
+    o.start(t0 + k * 0.3); o.stop(t0 + k * 0.3 + 0.15);
+  }
+  return sleep(n * 300 + 200);
+}
+
+async function waitUntil(ctx, tEnd, label) {
+  while (ctx.currentTime < tEnd) {
+    setStatus(`${label} ${Math.ceil(tEnd - ctx.currentTime)} s left`);
+    await sleep(200);
+  }
+}
+
+async function run() {
+  if (busy) return;
+  let s;
+  try { s = readSettings(); } catch (e) { setStatus(e.message, 'bad'); return; }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    setStatus('Microphone not available. Open this page over https:// (see instructions).', 'bad');
+    return;
+  }
+  busy = true; $('start').disabled = true;
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  let stream = null, wake = null, src = null, proc = null;
+  try {
+    await ctx.resume();
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 }
+    });
+    try { wake = await navigator.wakeLock.request('screen'); } catch (_) { /* optional */ }
+
+    for (let i = s.delay; i > 0; i--) { setStatus(`Starting in ${i} s. Place the phone now.`); await sleep(1000); }
+
+    const fs = ctx.sampleRate;
+    const rtMax = 2 * Math.max(10, s.maxFt - s.offset) * DSP.FT / MIN_SPEED + 0.05;
+    const segLen = Math.ceil(rtMax * fs);
+
+    src = ctx.createMediaStreamSource(stream);
+    proc = ctx.createScriptProcessor(4096, 1, 1);
+    const chunks = []; let firstT = null;
+    proc.onaudioprocess = e => {
+      chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+      if (firstT === null) firstT = ctx.currentTime;
+    };
+    src.connect(proc); proc.connect(ctx.destination);
+    const tWait = Date.now();
+    while (firstT === null) {
+      if (Date.now() - tWait > 5000) throw new Error('Microphone gave no sound data');
+      await sleep(20);
+    }
+
+    let starts = [], searchLen, template = null, fLo, fHi;
+    if (s.mode === 'chirp') {
+      template = DSP.makeChirp(fs, CHIRP.f0, CHIRP.f1, CHIRP.dur);
+      const buf = ctx.createBuffer(1, template.length, fs);
+      buf.copyToChannel(template, 0);
+      const P = rtMax + CHIRP.dur + 1.2, lead = 0.7, t0 = ctx.currentTime;
+      for (let k = 0; k < s.reps; k++) {
+        const t = t0 + lead + k * P;
+        const bs = ctx.createBufferSource(); bs.buffer = buf; bs.connect(ctx.destination); bs.start(t);
+        starts.push((t - firstT) * fs + 4096 - 0.2 * fs);
+      }
+      searchLen = Math.round(1.0 * fs); fLo = 400; fHi = 4500;
+      await waitUntil(ctx, t0 + lead + s.reps * P + 0.3, 'Measuring…');
+    } else {
+      const gap = Math.max(5, Math.ceil(rtMax + 1));
+      const t0 = ctx.currentTime;
+      await waitUntil(ctx, t0 + s.reps * gap + 1.5, `BANG now, then every ${gap} s.`);
+    }
+
+    proc.disconnect(); src.disconnect();
+    stream.getTracks().forEach(t => t.stop()); stream = null;
+    await beeps(ctx, 3, 1200);
+
+    setStatus('Processing…'); await sleep(50);
+    let total = 0; for (const c of chunks) total += c.length;
+    const rec = new Float32Array(total);
+    let off = 0; for (const c of chunks) { rec.set(c, off); off += c.length; }
+
+    if (s.mode === 'bang') {
+      const bangs = DSP.detectBangs(rec, fs, Math.round((rtMax + 0.3) * fs));
+      if (!bangs.length) throw new Error('No bang heard. Make a louder, sharper sound.');
+      starts = bangs.map(b => b - 0.02 * fs);
+      searchLen = Math.round(0.06 * fs); fLo = 300; fHi = 6000;
+    }
+
+    const res = DSP.alignAndAverage(rec, fs, starts, segLen, searchLen, template, fLo, fHi);
+    if (!res) throw new Error('No usable recording. Try again.');
+    last = { env: res.env, fs, mode: s.mode, count: res.count };
+    selected = 0;
+    showResult();
+    setStatus(`Done. Used ${res.count} ${s.mode === 'chirp' ? 'beeps' : 'bangs'}.`, 'good');
+  } catch (e) {
+    setStatus('Error: ' + e.message, 'bad');
+  } finally {
+    try { if (proc) proc.disconnect(); if (src) src.disconnect(); } catch (_) {}
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    if (wake) try { await wake.release(); } catch (_) {}
+    try { await ctx.close(); } catch (_) {}
+    busy = false; $('start').disabled = false;
+  }
+}
+
+function showResult() {
+  if (!last) return;
+  const s = softSettings();
+  const r = DSP.findEchoes(last.env, last.fs, s.c, s.minFt, s.maxFt, s.offset);
+  last.r = r;
+  $('resultCard').hidden = false;
+  const cands = $('cands'); cands.textContent = '';
+  if (!r.cands.length) {
+    $('big').textContent = 'No echo in range';
+    $('quality').textContent = 'Check the search range.';
+    $('quality').className = 'bad';
+    drawPlot(r);
+    return;
+  }
+  if (selected >= r.cands.length) selected = 0;
+  const b = r.cands[selected];
+  $('big').textContent = `${b.ft.toFixed(0)} ft  (${(b.ft * DSP.FT).toFixed(1)} m)`;
+  const q = DSP.quality(b.snr, last.count);
+  const qText = { clear: 'Clear echo', weak: 'Weak echo – repeat to confirm', none: 'No clear echo – result not reliable' }[q];
+  $('quality').textContent = `${qText} (strength ${b.snr.toFixed(1)}×)`;
+  $('quality').className = { clear: 'good', weak: 'warn', none: 'bad' }[q];
+  r.cands.forEach((c, k) => {
+    const btn = document.createElement('button');
+    btn.className = 'cand' + (k === selected ? ' sel' : '');
+    btn.textContent = `${c.ft.toFixed(0)} ft · ${c.snr.toFixed(1)}×`;
+    btn.onclick = () => { selected = k; showResult(); };
+    cands.appendChild(btn);
+  });
+  drawPlot(r);
+}
+
+function drawPlot(r) {
+  const cv = $('plot'), w = cv.clientWidth || 320, h = 220, dpr = window.devicePixelRatio || 1;
+  cv.width = w * dpr; cv.height = h * dpr;
+  const g = cv.getContext('2d'); g.scale(dpr, dpr);
+  g.fillStyle = '#fff'; g.fillRect(0, 0, w, h);
+  const { i0, i1, noise, ftPerSample, offsetFt } = r;
+  if (!(i1 > i0) || !(noise > 0)) return;
+  const env = last.env, L = 30, B = 20, maxDb = 30;
+  const ftA = i0 * ftPerSample + offsetFt, ftB = i1 * ftPerSample + offsetFt;
+  const X = ft => L + (ft - ftA) / (ftB - ftA) * (w - L - 5);
+  const Y = db => h - B - Math.max(0, Math.min(maxDb, db)) / maxDb * (h - B - 8);
+  const range = ftB - ftA, step = range > 800 ? 100 : range > 300 ? 50 : range > 100 ? 20 : 10;
+  g.strokeStyle = '#eee'; g.fillStyle = '#666'; g.font = '10px sans-serif'; g.lineWidth = 1;
+  for (let f = Math.ceil(ftA / step) * step; f <= ftB; f += step) {
+    const x = X(f); g.beginPath(); g.moveTo(x, 4); g.lineTo(x, h - B); g.stroke();
+    g.fillText(String(f), x - 8, h - 6);
+  }
+  for (let db = 0; db <= maxDb; db += 10) {
+    const y = Y(db); g.beginPath(); g.moveTo(L, y); g.lineTo(w, y); g.stroke();
+    g.fillText(db + 'dB', 0, y + 3);
+  }
+  g.strokeStyle = '#1f6feb'; g.beginPath();
+  const cols = w - L - 5;
+  for (let px = 0; px < cols; px++) {
+    const a = Math.floor(i0 + (i1 - i0) * px / cols), bnd = Math.max(a + 1, Math.floor(i0 + (i1 - i0) * (px + 1) / cols));
+    let m = 0; for (let i = a; i < bnd; i++) if (env[i] > m) m = env[i];
+    const y = Y(20 * Math.log10(m / noise + 1e-12));
+    if (px === 0) g.moveTo(L + px, y); else g.lineTo(L + px, y);
+  }
+  g.stroke();
+  r.cands.forEach((c, k) => {
+    g.strokeStyle = '#cf222e'; g.lineWidth = k === selected ? 2.5 : 1;
+    const x = X(c.ft); g.beginPath(); g.moveTo(x, 4); g.lineTo(x, h - B); g.stroke();
+  });
+}
+
+// ---------- Log ----------
+function loadLog() { try { return JSON.parse(localStorage.getItem('bwLog') || '[]'); } catch (_) { return []; } }
+function saveLogArr(a) { localStorage.setItem('bwLog', JSON.stringify(a)); }
+function renderLog() {
+  const a = loadLog(), t = $('log'); t.textContent = '';
+  const hr = t.insertRow(); ['Date', 'Depth (ft)', 'Strength', 'Mode'].forEach(x => { const th = document.createElement('th'); th.textContent = x; hr.appendChild(th); });
+  a.slice().reverse().forEach(e => {
+    const r = t.insertRow();
+    [new Date(e.t).toLocaleString(), e.ft.toFixed(0), e.snr.toFixed(1) + '×', e.mode].forEach(x => { r.insertCell().textContent = x; });
+  });
+}
+$('save').onclick = () => {
+  if (!last || !last.r || !last.r.cands[selected]) return;
+  const c = last.r.cands[selected];
+  const a = loadLog(); a.push({ t: Date.now(), ft: c.ft, snr: c.snr, mode: last.mode }); saveLogArr(a); renderLog();
+  setStatus('Saved.', 'good');
+};
+$('csv').onclick = () => {
+  const rows = ['date,depth_ft,strength,mode'].concat(loadLog().map(e => `${new Date(e.t).toISOString()},${e.ft.toFixed(1)},${e.snr.toFixed(2)},${e.mode}`));
+  const blob = new Blob([rows.join('\n')], { type: 'text/csv' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'borewell-levels.csv'; a.click();
+};
+$('clearLog').onclick = () => { if (confirm('Delete all saved readings?')) { saveLogArr([]); renderLog(); } };
+$('calib').onclick = () => {
+  const D = parseFloat($('known').value);
+  if (!last || !last.r || !last.r.cands[selected]) { setStatus('Take a reading first.', 'bad'); return; }
+  const off = softSettings().offset;
+  if (!(D > off + 5)) { setStatus('Enter the known depth in ft.', 'bad'); return; }
+  const tSec = last.r.cands[selected].i / last.fs;
+  const c = 2 * (D - off) * DSP.FT / tSec;
+  if (c < 300 || c > 400) { setStatus(`Calibration gives ${c.toFixed(0)} m/s, which is not realistic. Wrong echo selected?`, 'bad'); return; }
+  localStorage.setItem('bwSpeed', String(c)); showSpeed(); showResult();
+  setStatus(`Calibrated: ${c.toFixed(1)} m/s`, 'good');
+};
+$('resetCal').onclick = () => { localStorage.removeItem('bwSpeed'); showSpeed(); showResult(); setStatus('Calibration removed.'); };
+
+['minFt', 'maxFt', 'offset', 'temp'].forEach(id => $(id).addEventListener('change', () => { showSpeed(); showResult(); }));
+$('start').onclick = run;
+window.addEventListener('resize', () => { if (last && last.r) drawPlot(last.r); });
+showSpeed(); renderLog();
+</script>
+</body>
+</html>
